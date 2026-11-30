@@ -33,6 +33,12 @@ const DEEP_CUBE_CAP = 13000000; // phase-1 nodes per cube in the deep pass
 // no cube can starve the later cubes of an answer. Only binds on
 // pathological cubes; practice Phase 1 is ~1.2M per cube.
 const CUBE_PHASE1_CAP = 4000000;
+// Pass-A cap: Stage A may spend at most 3M per cube, so Stage B always has
+// >=1M of the 4M per-cube reserve left for the safety net + Pass B. This
+// makes the safety-net guarantee exact (W.M #449-wm, A.N #451-an): a cube
+// whose Pass A fails cannot burn the whole reserve before the net fires.
+// Never binds on tested cubes (practice max 608,874; worst fresh 2,624,386).
+const PASS_A_CAP = 3000000;
 const QUANTUM = 500000;
 let globalUsed = 0;
 
@@ -73,8 +79,8 @@ function runCapped(cube, opts, nodeCap, stopLen) {
 // needs, including `spent`: total nodes debited for this cube so far.
 // Pass A: cheap L1=11 on all six variants; solves the easy cubes outright.
 // Stops early once a solution at par+1 or better is in hand. Each variant
-// is limited by the per-cube Phase-1 cap, so one cube's Pass A cannot eat
-// the budget the later cubes need for their own Pass A.
+// is limited by the Pass-A cap (3M), so one cube's Pass A cannot eat the
+// >=1M reserve Stage B needs for the safety net and Pass B.
 function solveCubeA(cube, par) {
   const vs = variants(cube);
   let best = null, bestLen = 99;
@@ -82,7 +88,7 @@ function solveCubeA(cube, par) {
   let spent = 0;
   for (const [vc, back] of vs) {
     if (globalUsed >= GLOBAL_NODE_BUDGET) break;
-    const remain = CUBE_PHASE1_CAP - spent;
+    const remain = PASS_A_CAP - spent;
     if (remain <= 0) break;
     const cap = Math.min(2000000, remain);
     const r = runCapped(vc, { L1max: PASS_A_L1, maxLen: 24, maxNodes: 2000000, p2NodeBudget: 100000 }, cap, par + 1);
@@ -177,21 +183,25 @@ function writeSol(id, sol) {
 // before any cube gets Stage B spending: Stage A (cheap L1=11) runs for all
 // ten cubes first, then Stage B (safety net + L1=12) per cube. The per-cube
 // Phase-1 cap (4M each, 40M total) means the first cubes cannot starve the
-// later ones even in the pathological case.
+// later ones even in the pathological case, and Stage A is capped at 3M per
+// cube (PASS_A_CAP) so Stage B always keeps >=1M in reserve for the net.
 const states = new Map();
 for (const id of ids) states.set(id, solveCubeA(cubes.get(id), 15));
 const bests = new Map();
 for (const id of ids) bests.set(id, solveCubeB(15, states.get(id)));
 for (const id of ids) writeSol(id, bests.get(id));
 if (process.env.SYM_DEBUG) console.error(`[debug] after Phase 1: globalUsed=${globalUsed} bests=${[...bests.entries()].map(([k, v]) => k + ':' + (v ? v.length : '-')).join(' ')} p1spent=${[...states.entries()].map(([k, v]) => k + ':' + v.spent).join(' ')}`);
-// Phase 2: deep pass for cubes still above par+2.
+// Phase 2: deep pass for cubes still above par+2 — and for any cube left
+// unsolved by Phase 1 (cur null). solveDeep handles a null cur safely
+// (bestLen 99, maxLen 99), so an unsolved cube gets a deep attempt instead
+// of keeping its empty solution.txt (A.N #451-an catch).
 for (const id of ids) {
   const cur = bests.get(id);
-  if (!cur || cur.length <= 17) continue;
+  if (cur && cur.length <= 17) continue;
   const before = globalUsed;
   const improved = solveDeep(cubes.get(id), 15, cur);
-  if (process.env.SYM_DEBUG) console.error(`[debug] deep ${id}: used ${globalUsed - before}, globalUsed=${globalUsed}, ${cur.length} -> ${improved ? improved.length : '-'}`);
-  if (improved && improved.length < cur.length) {
+  if (process.env.SYM_DEBUG) console.error(`[debug] deep ${id}: used ${globalUsed - before}, globalUsed=${globalUsed}, ${cur ? cur.length : '-'} -> ${improved ? improved.length : '-'}`);
+  if (improved && (!cur || improved.length < cur.length)) {
     bests.set(id, improved);
     writeSol(id, improved);
   }
