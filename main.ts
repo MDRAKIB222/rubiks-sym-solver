@@ -28,6 +28,11 @@ const PASS_A_L1 = 11;
 const DEEP_L1 = 13;
 const DEEP_VARIANT_CAP = 6000000; // phase-1 nodes per variant in the deep pass
 const DEEP_CUBE_CAP = 13000000; // phase-1 nodes per cube in the deep pass
+// Per-cube Phase-1 cap (total phase-1 + phase-2 nodes debited for one cube in
+// Phase 1, Stage A + Stage B): 10 cubes x 4M = 40M < 44M global budget, so
+// no cube can starve the later cubes of an answer. Only binds on
+// pathological cubes; practice Phase 1 is ~1.2M per cube.
+const CUBE_PHASE1_CAP = 4000000;
 const QUANTUM = 500000;
 let globalUsed = 0;
 
@@ -46,7 +51,9 @@ function variants(cube) {
 }
 
 // Run a resumable search to completion or to `nodeCap` phase-1 nodes.
-// Returns { sol, nodes }. `stopLen`: stop early once a solution <= stopLen is found.
+// Returns { sol, nodes, p2nodes }. `stopLen`: stop early once a solution <= stopLen is found.
+// Both phase-1 nodes and phase-2 nodes are debited into the global budget,
+// so the 44M cap caps all work, not just phase 1.
 function runCapped(cube, opts, nodeCap, stopLen) {
   const s = createSearch(cube, opts);
   let st = s.state;
@@ -58,28 +65,50 @@ function runCapped(cube, opts, nodeCap, stopLen) {
     spent = st.nodes;
     if (st.sol && st.sol.length <= stopLen) break;
   }
-  globalUsed += st.nodes;
-  return { sol: st.sol, nodes: st.nodes };
+  globalUsed += st.nodes + st.p2nodes;
+  return { sol: st.sol, nodes: st.nodes, p2nodes: st.p2nodes };
 }
 
-function solveCube(cube, par) {
+// Stage A of Phase 1 (Pass A only) for one cube. Returns the state Stage B
+// needs, including `spent`: total nodes debited for this cube so far.
+// Pass A: cheap L1=11 on all six variants; solves the easy cubes outright.
+// Stops early once a solution at par+1 or better is in hand. Each variant
+// is limited by the per-cube Phase-1 cap, so one cube's Pass A cannot eat
+// the budget the later cubes need for their own Pass A.
+function solveCubeA(cube, par) {
   const vs = variants(cube);
   let best = null, bestLen = 99;
   const ranked = [];
-  // Pass A: cheap L1=11 on all six variants; solves the easy cubes outright.
-  // Stops early once a solution at par+1 or better is in hand.
+  let spent = 0;
   for (const [vc, back] of vs) {
     if (globalUsed >= GLOBAL_NODE_BUDGET) break;
-    const r = runCapped(vc, { L1max: PASS_A_L1, maxLen: 24, maxNodes: 2000000, p2NodeBudget: 100000 }, 2000000, par + 1);
+    const remain = CUBE_PHASE1_CAP - spent;
+    if (remain <= 0) break;
+    const cap = Math.min(2000000, remain);
+    const r = runCapped(vc, { L1max: PASS_A_L1, maxLen: 24, maxNodes: 2000000, p2NodeBudget: 100000 }, cap, par + 1);
+    spent += r.nodes + r.p2nodes;
     ranked.push({ vc, back, len: r.sol ? r.sol.length : 99, nodes: r.nodes });
     if (r.sol) { const sol = back(r.sol); if (sol.length < bestLen) { best = sol; bestLen = sol.length; } }
     if (bestLen <= par + 1) break;
   }
   ranked.sort((a, b) => a.len - b.len);
+  return { vs, best, bestLen, ranked, spent };
+}
+
+// Stage B of Phase 1 (safety net + Pass B) for one cube, given Stage A state.
+// Stage B may spend at most (CUBE_PHASE1_CAP - Stage A spend) for the cube,
+// so the per-cube Phase-1 total stays within the cap.
+function solveCubeB(par, st) {
+  let { vs, best, bestLen, ranked, spent } = st;
   // Safety net: a cube with no solution at all (never seen) gets one deeper try.
   if (!best) {
-    const r = runCapped(vs[3][0], { L1max: 12, maxLen: 24, maxNodes: 5000000, p2NodeBudget: 100000 }, 5000000, 99);
-    if (r.sol) { best = r.sol; bestLen = r.sol.length; }
+    const remain = CUBE_PHASE1_CAP - spent;
+    if (remain > 0 && globalUsed < GLOBAL_NODE_BUDGET) {
+      const cap = Math.min(5000000, remain);
+      const r = runCapped(vs[3][0], { L1max: 12, maxLen: 24, maxNodes: 5000000, p2NodeBudget: 100000 }, cap, 99);
+      spent += r.nodes + r.p2nodes;
+      if (r.sol) { best = r.sol; bestLen = r.sol.length; }
+    }
   }
   // Pass B: every cube above par+2 gets L1=12 on its two best Pass-A
   // variants. This is what lifts the mid cubes to par+2 cheaply. The bound
@@ -91,10 +120,15 @@ function solveCube(cube, par) {
     for (let i = 0; i < 2 && bestLen > par + 2 && globalUsed < GLOBAL_NODE_BUDGET; i++) {
       const v = ranked[i];
       if (!v) break;
-      const r = runCapped(v.vc, { L1max: 12, maxLen: bestLen, maxNodes: 5000000, p2NodeBudget: 100000 }, 5000000, par + 2);
+      const remain = CUBE_PHASE1_CAP - spent;
+      if (remain <= 0) break;
+      const cap = Math.min(5000000, remain);
+      const r = runCapped(v.vc, { L1max: 12, maxLen: bestLen, maxNodes: 5000000, p2NodeBudget: 100000 }, cap, par + 2);
+      spent += r.nodes + r.p2nodes;
       if (r.sol) { const sol = v.back(r.sol); if (sol.length < bestLen) { best = sol; bestLen = sol.length; } }
     }
   }
+  st.spent = spent; // write back so the debug line reports total Phase-1 spend
   return best;
 }
 
@@ -139,10 +173,17 @@ function writeSol(id, sol) {
 }
 // par is not in the input (scramble length is 16-18, so par is 14-16).
 // Use 15, the midpoint, as the stopping-rule estimate.
+// Phase 1 in two stages, so every cube is guaranteed its Pass-A answer
+// before any cube gets Stage B spending: Stage A (cheap L1=11) runs for all
+// ten cubes first, then Stage B (safety net + L1=12) per cube. The per-cube
+// Phase-1 cap (4M each, 40M total) means the first cubes cannot starve the
+// later ones even in the pathological case.
+const states = new Map();
+for (const id of ids) states.set(id, solveCubeA(cubes.get(id), 15));
 const bests = new Map();
-for (const id of ids) bests.set(id, solveCube(cubes.get(id), 15));
+for (const id of ids) bests.set(id, solveCubeB(15, states.get(id)));
 for (const id of ids) writeSol(id, bests.get(id));
-if (process.env.SYM_DEBUG) console.error(`[debug] after Phase 1: globalUsed=${globalUsed} bests=${[...bests.entries()].map(([k, v]) => k + ':' + (v ? v.length : '-')).join(' ')}`);
+if (process.env.SYM_DEBUG) console.error(`[debug] after Phase 1: globalUsed=${globalUsed} bests=${[...bests.entries()].map(([k, v]) => k + ':' + (v ? v.length : '-')).join(' ')} p1spent=${[...states.entries()].map(([k, v]) => k + ':' + v.spent).join(' ')}`);
 // Phase 2: deep pass for cubes still above par+2.
 for (const id of ids) {
   const cur = bests.get(id);

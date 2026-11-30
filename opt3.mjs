@@ -101,8 +101,8 @@ export function createSearch(cube, opts = {}) {
     if (cap < lb2) return;
     probes++;
     const r = phase2Exact(cp[d], ep8, mp, cc, cap > 14 ? 14 : cap, p2NodeBudget);
-    if (r) {
-      p2nodes += r.nodes;
+    p2nodes += r.nodes;
+    if (r.sol) {
       const total = pathTo(d).concat(r.sol);
       if (!best || total.length < best.length) {
         best = total;

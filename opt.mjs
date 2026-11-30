@@ -94,6 +94,9 @@ const MOVES2_IDX = new Int8Array(18).fill(-1);
 MOVES2.forEach((m, k) => { MOVES2_IDX[m] = k; });
 
 // ---- exact phase-2 IDA*: shortest G1 sequence <= cap, or null. Node-counted.
+// The node budget is cumulative across depth levels (one probe spends at most
+// `budget` total, not per level). Always returns { sol, nodes } so callers can
+// account for the nodes spent even when the probe fails.
 export function phase2Exact(cp, ep, mp, cc, cap, budget) {
   const path = [];
   let nodes = 0;
@@ -114,11 +117,11 @@ export function phase2Exact(cp, ep, mp, cc, cap, budget) {
   }
   const lb = prun2(cp, ep, mp, cc);
   for (let d = lb; d <= cap; d++) {
-    nodes = 0;
     const r = dfs(cp, ep, mp, cc, 0, -1, d);
     if (r) return { sol: r, nodes };
+    if (nodes > budget) break;
   }
-  return null;
+  return { sol: null, nodes };
 }
 
 // ---- G1 coordinates from (cperm, ep array)
@@ -169,8 +172,8 @@ export function searchOpt(cube, opts = {}) {
         probes++;
         p2calls++;
         const r = phase2Exact(cp, ep8, mp, cc, cap > 14 ? 14 : cap, p2NodeBudget);
-        if (r) {
-          p2nodes += r.nodes;
+        p2nodes += r.nodes;
+        if (r.sol) {
           const total = path1.concat(r.sol);
           if (!best || total.length < best.length) {
             best = total;
